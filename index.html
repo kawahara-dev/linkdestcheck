@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>配信リンクの宛先照合</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f6f4;--panel:#fff;--ink:#1b2320;--sub:#55615c;--line:#cfd6d2;--edge:#77837d;--accent:#0b6150;
+--ok:#0b6150;--ng:#ab1f1f;--warn:#7d4e00;--none:#4a5568}
+@media(prefers-color-scheme:dark){:root{--bg:#141917;--panel:#1d2421;--ink:#e8eeeb;--sub:#a5b2ac;--line:#3a4540;--edge:#7f8d86;--accent:#6fd3bb;
+--ok:#6fd3bb;--ng:#ff9a92;--warn:#f0c066;--none:#b4c0d0}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.7 system-ui,"Hiragino Sans","Yu Gothic UI",sans-serif}
+main{max-width:1040px;margin:0 auto;padding:24px 16px 64px}
+h1{font-size:1.5rem;margin:0}
+.lead,.hint{color:var(--sub);margin:.2em 0 1em}
+.hint{font-size:.86rem;margin:.2em 0 .5em}
+.cols{display:grid;grid-template-columns:2fr 3fr;gap:20px}
+@media(max-width:720px){.cols{grid-template-columns:1fr}}
+label{font-weight:700}
+textarea{width:100%;height:11em;padding:10px;border:1px solid var(--edge);border-radius:4px;background:var(--panel);color:var(--ink);font:14px/1.6 ui-monospace,Menlo,Consolas,monospace;resize:vertical}
+@media(max-width:720px){textarea{font-size:16px}} /* 16px未満だとiOSがフォーカス時に拡大する */
+textarea::placeholder{color:var(--sub);opacity:1}
+textarea:focus-visible,button:focus-visible{outline:3px solid var(--accent);outline-offset:1px}
+button{font:inherit;padding:4px 14px;margin:8px 8px 0 0;border:1px solid var(--line);border-radius:4px;background:var(--panel);color:var(--ink);cursor:pointer}
+#regs{font-size:.86rem;margin:.4em 0 0;padding:0;list-style:none}
+#regs li{overflow-wrap:anywhere}
+#regs .w{color:var(--warn)}
+#summary{font-size:1.2rem;font-weight:700;margin:28px 0 0}
+#counts,#ignored{color:var(--sub);font-size:.9rem;margin:0;overflow-wrap:anywhere}
+#list{list-style:none;margin:12px 0 0;padding:0;border-top:1px solid var(--line)}
+#list li{display:grid;grid-template-columns:9.5em 1fr;gap:4px 16px;padding:14px 0;border-bottom:1px solid var(--line)}
+@media(max-width:560px){#list li{grid-template-columns:1fr}}
+.v{font-weight:700;color:var(--c)}
+.v small{display:block;font-weight:400;color:var(--sub)}
+.dest{font-weight:700;overflow-wrap:anywhere}
+.why{margin:0}
+.raw{font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;color:var(--sub);overflow-wrap:anywhere;margin:4px 0 0}
+.ok{--c:var(--ok)}.danger,.ng,.bad{--c:var(--ng)}.page,.unknown{--c:var(--warn)}.unreg{--c:var(--none)}
+.sr{position:absolute;margin:0;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+aside{margin-top:24px;font-size:.9rem;color:var(--sub)}
+</style>
+</head>
+<body>
+<main>
+<h1>配信リンクの宛先照合</h1>
+<p class="lead">概要欄に貼ったリンクが、自分の思っているチャンネルを指しているかを確かめます。</p>
+<div class="cols">
+<section>
+<label for="expect">正しい宛先（最初に登録）</label>
+<p class="hint" id="h1">自分のチャンネルやページのURLを1行に1つ。前に名前を書いてもかまいません。</p>
+<textarea id="expect" spellcheck="false" autocomplete="off" aria-describedby="h1" placeholder="本家 https://www.youtube.com/@..."></textarea>
+<ul id="regs"></ul>
+</section>
+<section>
+<label for="paste">点検するリンク（貼るだけ）</label>
+<p class="hint" id="h2">URLだけでも、概要欄や固定コメントを丸ごとでも。貼ると下に結果が出ます。</p>
+<textarea id="paste" spellcheck="false" autocomplete="off" aria-describedby="h2"></textarea>
+</section>
+</div>
+<button type="button" id="sample">例を入れる</button><button type="button" id="clear">すべて消す</button><button type="button" id="undo" hidden>元に戻す</button>
+<p id="live" class="sr" role="status"></p>
+<p id="summary"></p>
+<p id="counts"></p>
+<p id="ignored"></p>
+<ul id="list"></ul>
+<aside>このツールはURLの文字だけを読みます。リンクは開かず、通信も保存もしません。そのため、ページが実在するか、転送されるか、動画の投稿者が誰かは分かりません。</aside>
+</main>
+<script>
+'use strict';
+const LinkCheck = (() => {
+  const MAX = 100000;
+  const LABEL = {danger:'要注意ドメイン', bad:'読み取れない', ng:'別の宛先', page:'ページ違い', unknown:'文字だけでは不明', unreg:'登録なし', ok:'一致'};
+  const ORDER = Object.keys(LABEL);
+  // サービス名と公式ドメイン。hosts は経路を解釈するホスト（www. は除いて比べる）
+  const SERVICES = {
+    youtube:{name:'YouTube', domains:['youtube.com','youtu.be','youtube-nocookie.com'], hosts:['youtube.com','m.youtube.com','music.youtube.com','youtu.be','youtube-nocookie.com']},
+    twitch:{name:'Twitch', domains:['twitch.tv'], hosts:['twitch.tv','m.twitch.tv','clips.twitch.tv','player.twitch.tv']},
+    x:{name:'X', domains:['x.com','twitter.com'], hosts:['x.com','twitter.com','mobile.x.com','mobile.twitter.com','m.twitter.com']},
+    instagram:{name:'Instagram', domains:['instagram.com'], hosts:['instagram.com']},
+    tiktok:{name:'TikTok', domains:['tiktok.com'], hosts:['tiktok.com','m.tiktok.com']},
+    twitcasting:{name:'ツイキャス', domains:['twitcasting.tv'], hosts:['twitcasting.tv']},
+    niconico:{name:'ニコニコ', domains:['nicovideo.jp'], hosts:['nicovideo.jp','sp.nicovideo.jp','live.nicovideo.jp','ch.nicovideo.jp']},
+    discord:{name:'Discord', domains:['discord.gg','discord.com'], hosts:['discord.gg','discord.com']}
+  };
+  const OFFICIAL = Object.values(SERVICES).flatMap(s => s.domains);
+  const BRANDS = ['youtube','twitch','twitter','instagram','tiktok','twitcasting','nicovideo','discord'];
+  const SHORT = new Set(['t.co','bit.ly','j.mp','tinyurl.com','is.gd','v.gd','x.gd','ow.ly','buff.ly','cutt.ly','rb.gy','goo.gl','ux.nu','onl.bz','onl.tw','onl.la','amzn.to','amzn.asia','nico.ms','vm.tiktok.com','vt.tiktok.com','forms.gle','lnk.to']);
+  const HIDDEN = /[\u0000-\u001f\u007f\u00ad\u061c\u115f\u1160\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\u3164\ufeff]/;
+  const LOOK = {'а':'a','е':'e','о':'o','р':'p','с':'c','у':'y','х':'x','і':'i','ј':'j','ѕ':'s','ԁ':'d','ɡ':'g','ո':'n','т':'t','ο':'o','α':'a','ν':'v','υ':'u','ι':'i','κ':'k','τ':'t','ρ':'p'};
+
+  const skeleton = s => [...s.normalize('NFKC').toLowerCase()].map(c => LOOK[c] || c).join('');
+  const under = (h, d) => h === d || h.endsWith('.' + d);
+  const dec = s => { try { return decodeURIComponent(s); } catch { return s; } };
+  // 末尾側の「持ち主が登録する部分」。co.jp などは3つ分を見る（主な形だけの簡易判定）
+  const tail = h => { const a = h.split('.'); return a.slice(/^(?:co|ne|or|ac|go|com|net|org)\.[a-z]{2}$/.test(a.slice(-2).join('.')) ? -3 : -2).join('.'); };
+  const bare = h => h.replace(/\.$/, '').replace(/^www\./, '');
+
+  // 1文字の挿入・削除・置換・隣接入れ替えで同じになるか
+  function near(a, b) {
+    if (a === b || Math.abs(a.length - b.length) > 1) return false;
+    let i = 0; while (i < a.length && a[i] === b[i]) i++;
+    if (a.length === b.length) return a.slice(i + 1) === b.slice(i + 1) ||
+      (a[i] === b[i + 1] && a[i + 1] === b[i] && a.slice(i + 2) === b.slice(i + 2));
+    return a.length > b.length ? a.slice(i + 1) === b.slice(i) : a.slice(i) === b.slice(i + 1);
+  }
+
+  // 公式を装ったホストの疑い。soft は、利用者が同じホストを登録していれば解除してよいもの
+  function suspicious(host, rawHost) {
+    if (OFFICIAL.some(d => under(host, d))) return null;
+    const sk = tail(skeleton(rawHost).replace(/\.$/, ''));
+    const same = OFFICIAL.find(d => d === sk);
+    if (same) return {why:`${same} に見える別の文字が使われています。`};
+    const inside = OFFICIAL.find(d => ('.' + host + '.').includes('.' + d + '.'));
+    if (inside) return {why:`${inside} が入っていますが、本当のドメインは末尾側の ${tail(host)} です。`};
+    const t = tail(host);
+    const typo = OFFICIAL.find(d => d.length >= 8 && (near(t, d) || t.replace(/vv/g, 'w').replace(/rn/g, 'm') === d));
+    if (typo) return {soft:true, why:`公式の ${typo} とよく似た別のドメインです。`};
+    const brand = BRANDS.find(b => host.split('.').includes(b));
+    if (brand) return {soft:true, why:`${brand} の名前が入っていますが、このツールが知っている公式ドメインではありません。`};
+    return null;
+  }
+
+  // URLから「誰のページか」を取り出す。id=持ち主が確定、hint=名前はあるが証明にならない、content=動画や投稿
+  const PATHS = {
+    youtube(h, seg, q) {
+      const video = v => v ? {content:['動画', v]} : {opaque:'動画IDがありません。'};
+      if (h === 'youtu.be') return video(seg[0]);
+      const [a, b] = seg;
+      if (!a) return {opaque:'YouTubeのトップページです。'};
+      if (a[0] === '@' && a.length > 1) return {id:['handle', a.slice(1).normalize('NFC').toLowerCase(), a], sub:seg.slice(1)};
+      if (a === 'channel') return /^UC[\w-]{22}$/.test(b || '') ? {id:['channel', b, b], sub:seg.slice(2)} : {opaque:'チャンネルIDの形が正しくありません（UCで始まる24文字）。'};
+      if ((a === 'c' || a === 'user') && b) return {id:[a, b.toLowerCase(), `${a}/${b}`], sub:seg.slice(2)};
+      if (a === 'watch') return video(q.get('v'));
+      if (a === 'embed' && b === 'live_stream' && /^UC[\w-]{22}$/.test(q.get('channel') || '')) return {id:['channel', q.get('channel'), q.get('channel')], sub:['live_stream']};
+      if (['live','shorts','embed','v'].includes(a)) return video(b);
+      if (a === 'playlist') return q.get('list') ? {content:['再生リスト', q.get('list')]} : {opaque:'再生リストIDがありません。'};
+      if (a === 'post' && b) return {content:['コミュニティ投稿', b]};
+      if (a === 'redirect') return {opaque:`外部サイトへの転送リンクです。URL内の転送先の記載: ${q.get('q') || 'なし'}`};
+      if (seg.length === 1 && !['feed','results','premium','gaming','account','clip','hashtag','live_chat','attribution_link'].includes(a)) return {id:['旧', a.toLowerCase(), a], sub:[]};
+      return {opaque:'チャンネルを示さないYouTubeのページです。'};
+    },
+    twitch(h, seg, q) {
+      const user = (u, sub) => /^\w{1,25}$/.test(u || '') ? {id:['user', u.toLowerCase(), u], sub} : {opaque:'Twitchのユーザー名として読めません。'};
+      if (h === 'clips.twitch.tv') return seg[0] ? {content:['クリップ', seg[0]]} : {opaque:'クリップIDがありません。'};
+      if (h === 'player.twitch.tv') return q.get('channel') ? user(q.get('channel'), []) : {opaque:'埋め込みプレーヤーです。'};
+      const [a, b, c] = seg;
+      if (!a) return {opaque:'Twitchのトップページです。'};
+      if (a === 'videos' && b) return {content:['動画', b]};
+      if ((a === 'popout' || a === 'embed') && b) return user(b, seg.slice(2));
+      if (['directory','downloads','jobs','settings','subscriptions','search','p','team','videos','popout','embed','login','signup','turbo','store','drops','wallet','moderator'].includes(a.toLowerCase())) return {opaque:'チャンネルを示さないTwitchのページです。'};
+      if (['clip','video','v'].includes(b) && c) return {content:[b === 'clip' ? 'クリップ' : '動画', c], hint:['user', a.toLowerCase(), a]};
+      return user(a, seg.slice(1));
+    },
+    x(h, seg, q) {
+      const user = (u, sub) => /^\w{1,15}$/.test(u || '') ? {id:['user', u.toLowerCase(), '@' + u], sub} : {opaque:'Xのユーザー名として読めません（英数字と_で15文字まで）。'};
+      const [a, b, c] = seg;
+      if (!a) return {opaque:'Xのトップページです。'};
+      if (a === 'intent' && (b === 'user' || b === 'follow') && q.get('screen_name')) return user(q.get('screen_name').replace(/^@/, ''), []);
+      if (a === 'i' && b === 'user' && /^\d+$/.test(c || '')) return {id:['uid', c, 'ユーザーID ' + c], sub:[]};
+      if (a === 'i' && ['spaces','broadcasts','communities','lists','events'].includes(b) && c) return {content:[{spaces:'スペース',broadcasts:'ライブ配信',communities:'コミュニティ',lists:'リスト',events:'イベント'}[b], c]};
+      if (a === 'i' && b === 'web' && c === 'status' && seg[3]) return {content:['投稿', seg[3]]};
+      if (['i','intent','home','explore','search','settings','share','hashtag','login','logout','signup','notifications','messages','compose','tos','privacy','jobs'].includes(a.toLowerCase())) return {opaque:'アカウントを示さないXのページです。'};
+      if ((b === 'status' || b === 'statuses') && c) return {content:['投稿', c], hint:['user', a.toLowerCase(), '@' + a]};
+      return user(a.replace(/^@/, ''), seg.slice(1));
+    },
+    instagram(h, seg) {
+      const [a, b, c] = seg;
+      if (['p','reel','reels','tv'].includes(a) && b) return {content:['投稿', b]};
+      if (!a || ['p','reel','reels','tv','explore','stories','accounts','direct','share'].includes(a)) return {opaque:'アカウントを示さないInstagramのページです。'};
+      if (['p','reel','reels','tv'].includes(b) && c) return {content:['投稿', c], hint:['user', a.toLowerCase(), '@' + a]};
+      return /^[\w.]{1,30}$/.test(a) ? {id:['user', a.toLowerCase(), '@' + a], sub:seg.slice(1)} : {opaque:'Instagramのユーザー名として読めません。'};
+    },
+    tiktok(h, seg) {
+      const [a, b, c] = seg;
+      if (!/^@[\w.]+$/.test(a || '')) return {opaque:'アカウントを示さないTikTokのページです。'};
+      const id = ['user', a.slice(1).toLowerCase(), a];
+      return ['video','photo'].includes(b) && c ? {content:['投稿', c], hint:id} : {id, sub:seg.slice(1)};
+    },
+    twitcasting(h, seg) {
+      const [a, b, c] = seg;
+      if (!a || !/^(?:[a-z]+:)?[\w-]+$/i.test(a)) return {opaque:'アカウントを示さないツイキャスのページです。'};
+      const id = ['user', a.toLowerCase(), a];
+      return b === 'movie' && c ? {content:['録画', c], hint:id} : {id, sub:seg.slice(1)};
+    },
+    niconico(h, seg) {
+      const [a, b, c] = seg;
+      if (h === 'ch.nicovideo.jp' && a && !['search','article','video','live'].includes(a)) return {id:['channel', a.toLowerCase(), 'チャンネル ' + a], sub:seg.slice(1)};
+      if (a === 'user' && /^\d+$/.test(b || '')) return {id:['user', b, 'ユーザー ' + b], sub:seg.slice(2)};
+      if (h === 'live.nicovideo.jp' && a === 'watch' && b === 'user' && /^\d+$/.test(c || '')) return {id:['user', c, 'ユーザー ' + c], sub:['live']};
+      if (a === 'watch' && b) return {content:[h === 'live.nicovideo.jp' ? '生放送' : '動画', b]};
+      return {opaque:'アカウントを示さないニコニコのページです。'};
+    },
+    discord(h, seg) {
+      const code = seg[0] === 'invite' ? seg[1] : h === 'discord.gg' ? seg[0] : '';
+      return code ? {id:['invite', code, '招待コード ' + code], sub:[]} : {opaque:'招待リンクではないDiscordのページです。'};
+    }
+  };
+
+  function parse(raw) {
+    const p = {raw, notes:[], dest:''};
+    const bad = why => Object.assign(p, {type:'bad', why});
+    if (HIDDEN.test(raw)) return bad('目に見えない文字が混ざっています。URLをコピーし直してください。');
+    const scheme = raw.match(/^([a-z][a-z0-9+.\-]*):\/\//i);
+    if (scheme && !/^https?$/i.test(scheme[1])) return bad(`先頭が「${scheme[1]}://」です。https:// で始まるか確認してください。`);
+    let u;
+    try { u = new URL(scheme ? raw : 'https://' + raw); } catch { return bad('URLとして読み取れません。'); }
+    if (!scheme) p.notes.push('https:// が付いていないため、貼る場所によってはリンクになりません。');
+    if (u.protocol === 'http:') p.notes.push('http:// です。https:// を使ってください。');
+    if (u.port) p.notes.push(`ポート番号 ${u.port} が付いています。`);
+    const full = u.hostname.replace(/\.$/, ''), host = bare(full);
+    p.host = host; p.dest = host;
+    if (u.username || u.password) return Object.assign(p, {type:'danger', why:`@ より前は飾りで、本当の行き先は ${host} です。`});
+    const rawHost = dec(raw.replace(/^[a-z]+:\/\//i, '').split(/[\/\\?#]/)[0].replace(/:\d*$/, ''));
+    const sus = suspicious(full, rawHost);
+    if (sus) { p.type = 'danger'; p.why = sus.why; p.soft = !!sus.soft; }
+    if (/(^|\.)xn--/.test(host)) p.notes.push(`英数字以外を含むドメインです（変換後: ${host}）。`);
+    const seg = u.pathname.split('/').filter(Boolean).map(dec);
+    const svc = Object.keys(SERVICES).find(k => SERVICES[k].domains.some(d => under(host, d)));
+    if (!sus) {
+      if (HIDDEN.test(seg.join('') + (svc ? [...u.searchParams.values()].join('') : ''))) return bad('%E2%80%8B のような形で、目に見えない文字が混ざっています。URLをコピーし直してください。');
+      // 「=https://…」は転送先などの正当な値。それ以外の位置にある2つ目の https:// は、URLどうしの連結とみなす
+      const joined = s => /(?:^|[^=])https?:\/\//i.test(s);
+      if (/^https?$/.test(host) || joined(u.hash.slice(1)) || (svc && joined(raw.replace(/^https?:\/\//i, '')))) return bad('URLの途中に別の https:// がつながっています。間に空白か改行を入れてください。');
+    }
+    const route = /^#!?\//.test(u.hash) ? dec(u.hash) : ''; // 「#/…」はページの指定。「#about」のような位置指定は無視する
+    p.key = host + (u.port && ':' + u.port) + '/' + seg.map(encodeURIComponent).join('/') + u.search + route;
+    if (SHORT.has(host)) return Object.assign(p, {type:'short', dest:`短縮URL ${host}/${seg.join('/')}`});
+    if (!svc) { p.type = p.type || 'web'; if (seg.length || route) p.dest = host + (u.port && ':' + u.port) + '/' + seg.join('/') + route; return p; }
+    Object.assign(p, {type:'service', svc});
+    const r = u.port ? {opaque:'公式サイトでは通常使わないポート番号が付いています。開けるか確認してください。'} : SERVICES[svc].hosts.includes(host) ? PATHS[svc](host, seg, u.searchParams) : {opaque:`${host} は対応していないページです。`};
+    Object.assign(p, r);
+    const n = SERVICES[svc].name;
+    p.dest = r.id ? `${n} ／ ${r.id[2]}` : r.content ? `${n} ／ ${r.content[0]} ${r.content[1]}` : n;
+    if (p.sub) { p.sub = p.sub.join('/').toLowerCase(); if (p.sub === 'featured') p.sub = ''; }
+    return p;
+  }
+
+  // 閉じ括弧の余りや文末の記号を、URLの外として落とす
+  function trim(s) {
+    const open = {')':'(', ']':'['}, depth = {'(':0, '[':0};
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] in depth) depth[s[i]]++;
+      else if (open[s[i]] && --depth[open[s[i]]] < 0) { s = s.slice(0, i); break; }
+    }
+    return s.replace(/[.,;:!?*|…！？]+$/, '');
+  }
+
+  function extract(text) {
+    const items = [], ignored = [];
+    const stop = '\\s<>"\'`“”‘’「」『』（）()【】〈〉《》〔〕［］｛｝＜＞、。';
+    text.split(/\r\n?|\n/).forEach((line, i) => {
+      const re = new RegExp(`[a-z][a-z0-9+.\\-]{0,20}:\\/\\/[^${stop.replace('()', '')}]+|(?<![\\w@.\\-/:%\\u00c0-\\u024f\\u0370-\\u04ff])(?:[a-z0-9\\u00c0-\\u024f\\u0370-\\u04ff-]+\\.)+[a-z]{2,}(?::\\d+)?(?:\\/[^${stop.replace('()', '')}]*)?`, 'gi');
+      let rest = '', last = 0, m, first = true;
+      while ((m = re.exec(line))) {
+        const raw = trim(m[0]);
+        re.lastIndex = m.index + Math.max(raw.length, 1);
+        const before = line.slice(last, m.index);
+        rest += before + ' '; last = re.lastIndex;
+        const p = parse(raw);
+        if (!/:\/\//.test(raw) && !raw.includes('/') && p.type === 'web') { ignored.push({line:i + 1, raw}); continue; }
+        p.line = i + 1; p.label = first ? before.replace(/[\s::\-|[\](]+$/, '').trim() : ''; first = false;
+        items.push(p);
+      }
+      rest += line.slice(last);
+      // 最後の2つは、「X:x.com/…」「日本語.jp/…」のように上の正規表現が拾わない形。黙って飛ばさない
+      if (/ttps?\s*[:：;]|ttps?\/\/|[:：/]\s*\/+[\w-]+\.[a-z]|[\p{L}\p{N}]\.(?:[\p{L}]{2,}|xn--[a-z0-9-]+)(?::\d+)?\/|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\//iu.test(rest))
+        items.push({raw:line.trim().slice(0, 300), line:i + 1, label:'', notes:[], dest:'', type:'bad', why:'リンクらしい文字がありますが、URLとして読み取れません。'});
+    });
+    return {items, ignored};
+  }
+
+  const usable = e => e.type === 'web' || (e.type === 'danger' && e.soft) || (e.type === 'service' && (e.id || e.content));
+  const nameOf = e => e.label ? `「${e.label}」（${e.dest}）` : ` ${e.dest} `;
+
+  function judge(p, regs) {
+    const out = (verdict, ...why) => ({...p, verdict, why:[...why, ...p.notes].filter(Boolean)});
+    if (p.type === 'bad') return out('bad', p.why);
+    const sameHost = regs.filter(e => !e.svc && e.host === p.host);
+    if (p.type === 'danger' && !(p.soft && sameHost.length)) return out('danger', p.why);
+    if (p.type === 'short') return out('unknown', '短縮URLなので、開くまで行き先が分かりません。元のURLに貼り替えるか、発行した画面で行き先を確認してください。');
+    if (!p.svc) {
+      const hit = sameHost.find(e => e.key === p.key);
+      if (hit) return out('ok', `登録した${nameOf(hit)}と同じURLです。`, p.why);
+      if (sameHost.length) return out('page', `サイトは登録と同じですが、ページが違います。登録: ${sameHost.map(e => e.dest).join('、')}`, p.why);
+      const b = BRANDS.find(x => p.host.includes(x));
+      return out('unreg', 'このサイトは正しい宛先に登録されていません。', b && `名前に ${b} を含みますが、このツールが知っている公式ドメインではありません。`);
+    }
+    const mine = regs.filter(e => e.svc === p.svc), name = SERVICES[p.svc].name;
+    if (p.opaque) return out('unknown', p.opaque);
+    if (p.content) {
+      const [kind, val] = p.content;
+      const kinds = mine.filter(e => e.content && e.content[0] === kind);
+      const hit = kinds.find(e => e.content[1] === val);
+      if (hit) return out('ok', `登録した${kind}と同じものです。`);
+      if (kinds.length && !mine.some(e => e.id)) return out('ng', `登録した${kind}とは別の${kind}です。登録: ${kinds.map(e => e.content[1]).join('、')}`);
+      let h = '';
+      if (p.hint) {
+        const accounts = mine.filter(e => e.id && e.id[0] === p.hint[0]);
+        h = `URL内に ${p.hint[2]} とありますが、ここを書き換えても同じ${kind}が開くことがあるため、持ち主の証明になりません。`;
+        if (accounts.length && !accounts.some(e => e.id[1] === p.hint[1])) h += '登録した名前とも違います。';
+      }
+      return out('unknown', `${kind}のURLだけでは、誰のものか分かりません。開いて投稿者を確認してください。`, h);
+    }
+    if (!mine.length) return out('unreg', `${name}の正しい宛先が登録されていません。`);
+    const comparable = mine.filter(e => e.id && e.id[0] === p.id[0]);
+    const hits = comparable.filter(e => e.id[1] === p.id[1]);
+    if (hits.length) {
+      const exact = hits.find(e => e.sub === p.sub);
+      if (exact) return out('ok', `登録した${nameOf(exact)}と同じです。`);
+      const top = hits.find(e => !e.sub);
+      if (top) return out('ok', `登録した${nameOf(top)}と同じです。`, `その中の「${p.sub}」ページを開きます。`);
+      return out('page', `持ち主は同じですが、ページが違います。登録: ${hits.map(e => e.sub).join('、')} ／ 貼ったリンク: ${p.sub || 'トップ'}`);
+    }
+    if (!comparable.length) return out('unknown', `登録とURLの形式が違うため、同じ持ち主か比べられません。登録: ${mine.map(e => e.dest).join('、')}`, 'この形式のURLも登録すると照合できます。');
+    const v = p.id[1];
+    const twin = comparable.find(e => skeleton(e.id[1]) === skeleton(v));
+    const typo = comparable.find(e => near(e.id[1], v));
+    const glued = comparable.find(e => v.startsWith(e.id[1]) && /^[^\x00-\x7f]/.test(v.slice(e.id[1].length)));
+    return out('ng', `登録した宛先と違います。登録: ${comparable.map(e => e.id[2]).join('、')}`,
+      twin ? '見た目はほぼ同じですが、別の文字が使われています。' : typo && '1文字だけ違うか、隣り合う2文字が入れ替わっています。',
+      glued && 'URLの直後に文章がつながっている可能性があります。空白か改行を入れてください。');
+  }
+
+  function run(expectText, pasteText) {
+    if (expectText.length > MAX || pasteText.length > MAX) return {error:`入力が長すぎます（1欄 ${MAX.toLocaleString()}文字まで）。分けて点検してください。`, regs:[], results:[], ignored:[]};
+    const regs = [];
+    expectText.split(/\r\n?|\n/).forEach((line, i) => {
+      if (!line.trim()) return;
+      const {items} = extract(line);
+      if (!items.length) regs.push({line:i + 1, raw:line.trim(), warn:'URLが見つかりません。https:// から登録してください。'});
+      for (const e of items) {
+        e.line = i + 1;
+        if (!usable(e)) e.warn = e.type === 'short' ? '短縮URLは行き先が分からないため、照合に使えません。' : e.why || e.opaque;
+        else if (e.type === 'danger') e.caution = e.why + '登録が正しいか確認してください。';
+        else if (e.content) e.caution = `${e.content[0]}そのものとして登録しました。チャンネルの照合にはチャンネルのURLが必要です。`;
+        regs.push(e);
+      }
+    });
+    const good = regs.filter(e => !e.warn);
+    const {items, ignored} = extract(pasteText);
+    const results = items.map(p => judge(p, good));
+    results.sort((a, b) => ORDER.indexOf(a.verdict) - ORDER.indexOf(b.verdict) || a.line - b.line);
+    return {regs, results, ignored};
+  }
+  return {run, LABEL, ORDER};
+})();
+
+(() => {
+  const $ = id => document.getElementById(id);
+  const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text) n.textContent = text; return n; };
+  // 読み上げ用の通知。入力のたびに読まれないよう、手が止まってから1回だけ書き換える
+  let timer, saved;
+  const announce = text => { clearTimeout(timer); timer = setTimeout(() => { if ($('live').textContent !== text) $('live').textContent = text; }, 800); };
+  const SAMPLE = [
+    '本家 https://www.youtube.com/@sample_ch\n配信 https://www.twitch.tv/sample_ch\n告知 https://x.com/sample_ch',
+    'チャンネル登録 https://youtube.com/@Sample_Ch?sub_confirmation=1\n配信はこちら https://www.twitch.tv/sampel_ch\nX https://twitter.com/sample_ch\n前回の動画 https://youtu.be/abcdefghijk\nグッズ https://bit.ly/sample\n配信2 https://twitch.tv.example.com/sample_ch'
+  ];
+  const values = () => [$('expect').value, $('paste').value];
+  const put = v => { [$('expect').value, $('paste').value] = v; render(); };
+  // ボタンで入力を置き換える前に控え、「元に戻す」を出す。手を加えていない例では、先に控えた自分の入力を上書きしない
+  const keep = () => { const v = values(); if (v.some(x => x.trim()) && !(saved && saved.some(x => x.trim()) && v.every((x, i) => x === SAMPLE[i]))) saved = v; $('undo').hidden = !saved; };
+  function render() {
+    const {error, regs, results, ignored} = LinkCheck.run($('expect').value, $('paste').value);
+    $('regs').replaceChildren(...regs.map(e => el('li', e.warn || e.caution ? 'w' : '', e.warn ? `${e.line}行目: ${e.warn}` : `${e.dest}${e.sub ? '（' + e.sub + '）' : ''}${e.caution ? ' — ' + e.caution : ''}`)));
+    const okCount = results.filter(r => r.verdict === 'ok').length, rest = results.length - okCount;
+    $('summary').textContent = error || (results.length ? (rest ? `${results.length}件中 ${rest}件を確認してください` : `${results.length}件すべて、登録した宛先と一致しました${ignored.length ? `（ほかに点検しなかった文字が${ignored.length}件）` : ''}`) : $('paste').value.trim() ? 'リンクが見つかりません' : '');
+    const warns = regs.filter(e => e.warn || e.caution).length;
+    announce([$('summary').textContent, warns && `登録欄に注意が${warns}件あります`].filter(Boolean).join('。'));
+    $('counts').textContent = LinkCheck.ORDER.map(k => [LinkCheck.LABEL[k], results.filter(r => r.verdict === k).length]).filter(x => x[1]).map(x => x.join(' ')).join(' ／ ');
+    $('ignored').textContent = ignored.length ? `点検しなかったドメインらしい文字: ${ignored.map(x => `${x.raw}（${x.line}行目）`).join('、')}` : '';
+    $('list').replaceChildren(...results.map(r => {
+      const li = el('li', r.verdict), v = el('div', 'v', LinkCheck.LABEL[r.verdict]), d = el('div');
+      v.append(el('small', '', `${r.line}行目`));
+      if (r.dest) d.append(el('div', 'dest', r.dest));
+      for (const w of r.why) d.append(el('p', 'why', w));
+      d.append(el('p', 'raw', r.raw));
+      li.append(v, d);
+      return li;
+    }));
+  }
+  $('expect').addEventListener('input', render);
+  $('paste').addEventListener('input', render);
+  $('clear').addEventListener('click', () => { keep(); put(['', '']); $('expect').focus(); });
+  $('sample').addEventListener('click', () => { keep(); put(SAMPLE); });
+  // もう一度押すと入れ替わるので、どちらの内容も失われない
+  $('undo').addEventListener('click', () => { const now = values(); put(saved); saved = now; });
+  render();
+})();
+</script>
+<footer data-maru-crosslinks style="margin:32px auto 0;max-width:880px;padding:14px 16px;border-top:1px solid #ccc;font-size:13px;line-height:1.7;color:#555;font-family:system-ui,-apple-system,'Hiragino Kaku Gothic ProN',sans-serif;"><p style="margin:0;">同じ作者の無料ツール：<a href="https://kawahara-dev.github.io/csvdiff/">CSV差分チェッカー</a> ／ <a href="https://kawahara-dev.github.io/csvjoincheck/">CSV結合キー事前点検</a> ／ <a href="https://kawahara-dev.github.io/delivercheck/">納品仕様チェッカー</a> ／ <a href="https://kawahara-dev.github.io/liczip/">ライセンス混入ZIPチェッカー</a> ／ <a href="https://kawahara-dev.github.io/zipnafuda/">ZIP名札</a> ／ <a href="https://kawahara-dev.github.io/loganonymizer/">ログ匿名化ツール</a> ／ <a href="https://kawahara-dev.github.io/dummydata/">ダミーテストデータ生成</a> ／ <a href="https://github.com/kawahara-dev/sitecheck">sitecheck</a></p></footer>
+</body>
+</html>
